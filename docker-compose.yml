@@ -1,0 +1,276 @@
+# =============================================================================
+#  Reservatório — stack completa em arquivo único
+#  PHP 8.5 (FPM) · PostgreSQL 18 · Nginx · Redis 8 · Traefik 3
+#
+#  Requer Docker Compose v2.23+ (usa `build.dockerfile_inline` e `configs.content`).
+#  Verifique com: docker compose version
+#
+#  Subir:  docker compose up -d --build
+#  Logs:   docker compose logs -f
+#  Parar:  docker compose down          (down -v APAGA banco e cache)
+# =============================================================================
+
+name: reservatorio
+
+# Variáveis: defina no ambiente ou crie um .env ao lado deste arquivo. Os valores após ":-" são os padrões de desenvolvimento.
+services:
+
+  # Traefik — proxy reverso e gestão automática dos certificados TLS
+  traefik:
+    image: traefik:v3.7.11
+    container_name: reservatorio-traefik
+    restart: unless-stopped
+    command:
+      - --api.dashboard=true
+      - --providers.docker=true
+      - --providers.docker.exposedByDefault=false
+      - --providers.docker.network=reservatorio-web
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.websecure.address=:443
+      - --certificatesresolvers.le.acme.email=${ACME_EMAIL:-voce@seudominio.com.br}
+      - --certificatesresolvers.le.acme.storage=/letsencrypt/acme.json
+      - --certificatesresolvers.le.acme.httpchallenge=true
+      - --certificatesresolvers.le.acme.httpchallenge.entrypoint=web
+      # DESENVOLVIMENTO: descomente para não queimar o rate limit do Let's Encrypt
+      # - --certificatesresolvers.le.acme.caserver=https://acme-staging-v02.api.letsencrypt.org/directory
+      - --log.level=INFO
+      - --accesslog=true
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - certs:/letsencrypt
+    networks:
+      - web
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=reservatorio-web
+      - traefik.http.routers.painel.rule=Host(`traefik.${APP_DOMAIN:-reservatorio.localhost}`)
+      - traefik.http.routers.painel.entrypoints=websecure
+      - traefik.http.routers.painel.tls.certresolver=le
+      - traefik.http.routers.painel.service=api@internal
+      - traefik.http.routers.painel.middlewares=painel-auth
+      # Gere o hash com:  htpasswd -nbB admin 'senha' | sed -e 's/\$/\$\$/g'
+      - traefik.http.middlewares.painel-auth.basicauth.users=${TRAEFIK_AUTH:-admin:$$2y$$05$$troque.este.hash.pelo.seu.valor.real.aqui.ok}
+
+  # Nginx — estáticos (inclusive o build do Vite) e repasse dos .php ao FPM
+  nginx:
+    build:
+      context: .
+      dockerfile: docker/php/Dockerfile
+      target: web
+    image: reservatorio-web:latest
+    container_name: reservatorio-nginx
+    restart: unless-stopped
+    depends_on:
+      - php
+    volumes:
+      - ./:/var/www/html:ro
+    configs:
+      - source: nginx_site
+        target: /etc/nginx/conf.d/default.conf
+    networks:
+      - web       # recebe do Traefik
+      - internal  # conversa com o php-fpm
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=reservatorio-web
+      - traefik.http.routers.reservatorio.rule=Host(`${APP_DOMAIN:-reservatorio.localhost}`)
+      - traefik.http.routers.reservatorio.entrypoints=websecure
+      - traefik.http.routers.reservatorio.tls.certresolver=le
+      - traefik.http.services.reservatorio.loadbalancer.server.port=80
+
+  # PHP-FPM 8.5 — imagem construída sobre a oficial. A oficial não traz pdo_pgsql nem a extensão redis; o Dockerfile vai inline.
+  php:
+    image: reservatorio-php:8.5.9-fpm-alpine3.24
+    container_name: reservatorio-php
+    restart: unless-stopped
+    build:
+      context: .
+      args:
+        UID: ${UID:-1000}
+        GID: ${GID:-1000}
+      dockerfile_inline: |
+        FROM php:8.5.9-fpm-alpine3.24
+
+        ADD --chmod=0755 \
+            https://github.com/mlocati/docker-php-extension-installer/releases/latest/download/install-php-extensions \
+            /usr/local/bin/
+
+        RUN install-php-extensions \
+                pdo_pgsql pgsql redis opcache intl zip bcmath pcntl sockets @composer
+
+        RUN mv "$$PHP_INI_DIR/php.ini-production" "$$PHP_INI_DIR/php.ini" \
+         && { \
+              echo "opcache.enable=1"; \
+              echo "opcache.memory_consumption=256"; \
+              echo "opcache.max_accelerated_files=20000"; \
+              echo "opcache.validate_timestamps=${OPCACHE_REVALIDATE:-1}"; \
+              echo "opcache.jit=tracing"; \
+              echo "opcache.jit_buffer_size=128M"; \
+              echo "memory_limit=512M"; \
+              echo "upload_max_filesize=64M"; \
+              echo "post_max_size=64M"; \
+              echo "date.timezone=America/Porto_Velho"; \
+              echo "expose_php=Off"; \
+            } > "$$PHP_INI_DIR/conf.d/reservatorio.ini"
+
+        # Alinha o UID do www-data ao do host para não brigar com o bind mount
+        ARG UID=1000
+        ARG GID=1000
+        RUN apk add --no-cache shadow \
+         && usermod -u $${UID} www-data \
+         && groupmod -g $${GID} www-data \
+         && apk del shadow \
+         && chown -R www-data:www-data /var/www
+
+        WORKDIR /var/www/html
+        USER www-data
+        EXPOSE 9000
+        CMD ["php-fpm"]
+    working_dir: /var/www/html
+    volumes:
+      - ./:/var/www/html
+    environment:
+      APP_ENV: ${APP_ENV:-local}
+      DB_CONNECTION: pgsql
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_DATABASE: ${POSTGRES_DB:-reservatorio}
+      DB_USERNAME: ${POSTGRES_USER:-reservatorio}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-reservatorio}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-reservatorio}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - internal
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL 18
+  # ATENÇÃO: no PG 18 o PGDATA virou /var/lib/postgresql/18/docker e o VOLUME
+  # declarado é /var/lib/postgresql. Montar em .../data NÃO persiste os dados.
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:18.6-alpine3.24
+    container_name: reservatorio-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-reservatorio}
+      POSTGRES_USER: ${POSTGRES_USER:-reservatorio}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-reservatorio}
+      POSTGRES_INITDB_ARGS: --encoding=UTF8 --locale-provider=icu --icu-locale=pt-BR
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    ports:
+      - "127.0.0.1:5432:5432"   # remova em produção
+    networks:
+      - internal
+
+  # Redis 8 — sessões, cache e filas de notificação das reservas
+  redis:
+    image: redis:8.10.1-alpine3.23
+    container_name: reservatorio-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-reservatorio}"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-reservatorio}
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    ports:
+      - "127.0.0.1:6379:6379"   # remova em produção
+    networks:
+      - internal
+
+# -----------------------------------------------------------------------------
+# Config do Nginx embutida.
+# IMPORTANTE: todo "$" de variável do Nginx aparece como "$$" — o Compose
+# interpola "$" antes de gravar o arquivo. O container recebe "$" simples.
+# -----------------------------------------------------------------------------
+configs:
+  nginx_site:
+    content: |
+      server {
+          listen 80;
+          server_name _;
+
+          root  /var/www/html/public;
+          index index.php index.html;
+
+          charset utf-8;
+          client_max_body_size 64m;
+
+          # O TLS termina no Traefik; recupera o IP real do visitante.
+          set_real_ip_from 172.16.0.0/12;
+          set_real_ip_from 192.168.0.0/16;
+          real_ip_header   X-Forwarded-For;
+          real_ip_recursive on;
+
+          gzip on;
+          gzip_types text/css text/javascript application/javascript application/json image/svg+xml;
+          gzip_min_length 1024;
+
+          # Assets versionados do Vite (public/build)
+          location /build/ {
+              access_log off;
+              expires 1y;
+              add_header Cache-Control "public, immutable";
+              try_files $$uri =404;
+          }
+
+          location = /favicon.ico { access_log off; log_not_found off; }
+          location = /robots.txt  { access_log off; log_not_found off; }
+
+          location / {
+              try_files $$uri $$uri/ /index.php?$$query_string;
+          }
+
+          # Front controller único: nenhum outro .php é executável.
+          location ~ ^/index\.php(/|$$) {
+              include fastcgi_params;
+              fastcgi_pass  php:9000;
+              fastcgi_split_path_info ^(.+\.php)(/.*)$$;
+              fastcgi_param SCRIPT_FILENAME $$document_root$$fastcgi_script_name;
+              fastcgi_param PATH_INFO       $$fastcgi_path_info;
+              fastcgi_param DOCUMENT_ROOT   $$document_root;
+              fastcgi_param HTTPS           $$http_x_forwarded_proto;
+              fastcgi_hide_header X-Powered-By;
+              fastcgi_read_timeout 120s;
+              fastcgi_buffers 16 16k;
+              fastcgi_buffer_size 32k;
+              internal;
+          }
+
+          location ~ \.php$$ { return 404; }
+
+          location ~ /\.(?!well-known).* { deny all; }
+      }
+
+networks:
+  web:
+    name: reservatorio-web
+  internal:
+    name: reservatorio-internal
+
+volumes:
+  pgdata:
+  redisdata:
+  certs:
